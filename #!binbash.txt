@@ -1,0 +1,103 @@
+#!/bin/bash
+set -e
+
+echo "=== 🚚 Setup do Projeto Foodtruck ==="
+
+# 1) Atualização do sistema
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y git curl ufw nginx certbot python3-certbot-nginx
+
+# 2) Firewall
+sudo ufw enable
+sudo ufw allow 22/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+
+# 3) Docker (instalação limpa)
+sudo systemctl stop docker docker.socket || true
+sudo apt-get purge -y docker* containerd* runc || true
+sudo rm -rf /var/lib/docker /var/lib/containerd || true
+sudo apt-get autoremove --purge -y && sudo apt-get autoclean
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo systemctl enable --now docker
+sudo usermod -aG docker $USER
+
+# 4) UV (ambiente Python)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source ~/.profile || true
+source ~/.bashrc || true
+
+# 5) Clonar projeto backend
+mkdir -p ~/projetos && cd ~/projetos
+if [ ! -d "projeto_aplicado_foodtruck" ]; then
+  git clone https://github.com/bentoluizv/projeto_aplicado_foodtruck.git
+fi
+cd projeto_aplicado_foodtruck
+uv venv --python 3.13
+source .venv/bin/activate
+uv sync --group dev --group test
+uv pip install -e .
+
+# 6) Banco Postgres via Docker
+docker run -d --name foodtruck-postgres \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=CHANGE_ME \
+  -e POSTGRES_DB=foodtruck \
+  -p 5432:5432 postgres:16
+
+# 7) Inicialização de banco
+uv run alembic upgrade head || true
+uv run python -m projeto_aplicado.cli database init || true
+
+# 8) Systemd service
+SERVICE_FILE=/etc/systemd/system/foodtruck.service
+sudo tee $SERVICE_FILE > /dev/null << 'EOF'
+[Unit]
+Description=Foodtruck API service
+After=network.target
+
+[Service]
+Type=simple
+User='"$USER"'
+WorkingDirectory=/home/"$USER"/projetos/projeto_aplicado_foodtruck
+EnvironmentFile=/home/"$USER"/projetos/projeto_aplicado_foodtruck/.env
+ExecStart=/home/"$USER"/projetos/projeto_aplicado_foodtruck/.venv/bin/uv run task dev
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now foodtruck.service
+
+# 9) Nginx configuração básica
+NGINX_CONF=/etc/nginx/sites-available/foodtruck.xmti.com.br
+sudo tee $NGINX_CONF > /dev/null << 'EOF'
+server {
+    listen 80;
+    server_name foodtruck.xmti.com.br;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+
+sudo ln -sf $NGINX_CONF /etc/nginx/sites-enabled/foodtruck.xmti.com.br
+sudo nginx -t && sudo systemctl reload nginx
+
+# 10) Certbot TLS
+sudo certbot --nginx -d foodtruck.xmti.com.br || true
+
+echo "=== ✅ Setup concluído! ==="
+echo "Agora faça logout/login para aplicar grupo docker."
